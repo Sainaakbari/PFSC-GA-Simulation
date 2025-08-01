@@ -1,0 +1,856 @@
+import settings
+from simulation import Simulator, Plan, transform_demand
+import numpy as np
+from settings import fitness_formula, ITEM_AGE_TO_DISCARD
+import random
+
+
+class FitnessManager:
+    def __init__(self,
+                 num_days,
+                 num_suppliers,
+                 num_warehouses,
+                 num_retailers,
+                 demand_distribution,
+                 num_simulations_per_individual,
+                 supplier_to_warehouse_cost,
+                 warehouse_to_retailer_cost,
+                 warehouse_to_retailer_setup_cost,
+                 retailer_stock_cost,
+                 num_retailer_initial_items,
+                 item_initial_price,
+                 beta,
+                 max_domain
+                 ):
+        self.num_days = num_days
+        self.num_suppliers = num_suppliers
+        self.num_warehouses = num_warehouses
+        self.num_retailers = num_retailers
+        self.demand_distribution = demand_distribution
+        self.num_simulations_per_individual = num_simulations_per_individual
+        self.item_initial_price = item_initial_price
+        self.beta = beta
+        self.max_domain = max_domain
+
+        self.sim = Simulator(num_suppliers=num_suppliers,
+                             num_warehouses=num_warehouses,
+                             num_retailers=num_retailers,
+                             supplier_to_warehouse_cost=supplier_to_warehouse_cost,
+                             warehouse_to_retailer_cost=warehouse_to_retailer_cost,
+                             warehouse_to_retailer_setup_cost=warehouse_to_retailer_setup_cost,
+                             retailer_stock_cost=retailer_stock_cost,
+                             num_retailer_initial_items=num_retailer_initial_items)
+        self.day_plan_len = num_suppliers * num_warehouses + num_warehouses * num_retailers
+        self.demand_list = []
+        self.disruption_days_list = []
+        self.lead_times_list = []
+
+    def adjust_demand_for_disruption(self, demand_list):
+
+        result_list = []
+
+        for demand, disruption_days in zip(demand_list, self.disruption_days_list):
+            result = []
+            for i, d in demand.items():
+                result_d = {}
+                # i+1 is disruption day, so after that we need to adjust
+                m_disruption_days = max(disruption_days)
+                if i + 1 >= m_disruption_days:
+                    for k, v in d.items():
+                        price_origin = v['price']
+                        price_new = price_origin * (
+                                1 + settings.D_ALPHA * np.exp(-settings.D_GAMMA * (i + 1 - m_disruption_days)))
+                        count_new = int(v['count'] * np.exp(-settings.D_BETA * (price_new - price_origin)))
+
+                        result_d[k] = {'count': count_new, 'price': price_new}
+                else:
+                    result_d = d.copy()
+                result.append(result_d)
+            result_list.append(result)
+        return result_list
+
+    def sample_disruptions(self):
+        disruption_day = random.randint(2, settings.D_MAX_DAY)
+        disruption_period = random.randint(1, settings.D_MAX_PERIOD)
+        disruption_days_list = []
+        for i in range(self.num_simulations_per_individual):
+            disruption_days_list.append([i + 1 for i in range(disruption_day, disruption_day + disruption_period)])
+        self.disruption_days_list = disruption_days_list
+
+    def sample_demand(self):
+        demand_list = []
+        for i in range(self.num_simulations_per_individual):
+            d = {}
+            for k, v in self.demand_distribution.items():
+                d[k] = np.max([0, int(np.round(np.random.normal(v['mean'], v['std'])))])
+            a = transform_demand(d, item_initial_price=self.item_initial_price, beta=self.beta)
+            demand_list.append({day: a for day in range(self.num_days)})
+        self.demand_list = self.adjust_demand_for_disruption(demand_list)
+
+    def sample_lead_time(self):
+        self.lead_time_list = []
+        for i in range(self.num_simulations_per_individual):
+            lead_times = []
+            for r in range(self.num_retailers):
+                lead_times.append(random.randint(settings.MIN_LEAD_TIME, settings.MAX_LEAD_TIME))
+            self.lead_times_list.append(lead_times)
+
+    def write_logs(self, gen, logs):
+        import pandas as pd
+        import datetime
+        import os
+
+        print(gen)
+        os.makedirs('outputs', exist_ok=True)
+
+        writer = pd.ExcelWriter(f"outputs/{datetime.datetime.now().strftime('%Y%m%d-%H%M.xlsx')}")
+        df = pd.DataFrame(logs)
+        stats = {'num_suppliers': self.num_suppliers,
+                 'num_warehouses': self.num_warehouses,
+                 'num_retailers': self.num_retailers,
+                 'demand_distribution': self.demand_distribution,
+                 'num_simulations_per_individual': self.num_simulations_per_individual,
+                 'best_individual': gen,
+                 'fitness_mean': df['fitness'].mean(),
+                 'fitness_std': np.std(df['fitness']),
+                 'total_sell_mean': df['total_sell'].mean(),
+                 'total_cost_mean': df['total_cost'].mean(),
+                 'total_transport_cost_sw_mean': df['total_transport_cost_sw'].mean(),
+                 'total_transport_cost_wr_mean': df['total_transport_cost_wr'].mean(),
+                 'total_setup_cost_wr_mean': df['total_setup_cost_wr'].mean(),
+                 }
+        pd.Series(stats).to_excel(writer, sheet_name='stats')
+
+        for i, l in enumerate(logs):
+            stats = l.copy()
+            del stats['log_transport']
+            del stats['log_warehouse']
+            del stats['log_retailer']
+            pd.Series(stats).to_excel(writer, sheet_name=f"sim_{i}_stats")
+            pd.DataFrame(l['log_transport']).to_excel(writer, sheet_name=f"sim_{i}_transport", index=False)
+            pd.DataFrame(l['log_warehouse']).to_excel(writer, sheet_name=f"sim_{i}_warehouse", index=False)
+            pd.DataFrame(l['log_retailer']).to_excel(writer, sheet_name=f"sim_{i}_retailer", index=False)
+        writer.close()
+
+    def calculate(self, gen, write_logs=False):
+        gen = np.round(gen)
+        fitness_list = []
+        logs = []
+
+        if write_logs:
+            self.sample_disruptions()
+            self.sample_demand()
+            self.sample_lead_time()
+
+        for demand, lead_times, disruption_days in zip(self.demand_list, self.lead_times_list,
+                                                       self.disruption_days_list):
+            fitness = self.calc_fitness(gen, demand, lead_times, disruption_days)
+            fitness_list.append(fitness)
+
+            if write_logs:
+                l_log = {
+                    'log_transport': self.sim.log_transport,
+                    'log_warehouse': self.sim.log_warehouse,
+                    'log_retailer': self.sim.log_retailer,
+                    'total_sell': self.sim.total_sell,
+                    'total_cost': self.sim.total_cost,
+                    'total_transport_cost_sw': self.sim.total_transport_cost_s_w,
+                    'total_transport_cost_wr': self.sim.total_transport_cost_w_r,
+                    'total_setup_cost_wr': self.sim.total_setup_cost_w_r,
+                    'fitness': fitness,
+                    'lead_times': lead_times,
+                    'disruption_days': disruption_days,
+                }
+                l_log.update({f'demand_{i}': d for i, d in enumerate(demand)})
+                logs.append(l_log)
+
+        if write_logs:
+            self.write_logs(gen, logs)
+        if fitness_formula == 'mean':
+            return np.mean(fitness_list)
+        elif fitness_formula == 'mean/std':
+            return np.mean(fitness_list) / max([np.std(fitness_list), 1])
+        elif fitness_formula == 'std':
+            return np.std(fitness_list)
+        else:
+            raise Exception("invalid fitness_formula setting")
+
+    def calc_fitness(self, g, demand, lead_time_list, disruption_days) -> float:
+
+        supplier_to_warehouse_plan_list = []  # contains every day plan
+        warehouse_to_retailer_plan_list = []  # contains every day plan
+        for day in range(self.num_days):
+            today_g = g[day * self.day_plan_len:(day + 1) * self.day_plan_len]
+
+            s_w_g = today_g[:self.num_suppliers * self.num_warehouses]
+            supplier_to_warehouse_plan = []
+            for s in range(self.num_suppliers):
+                for w in range(self.num_warehouses):
+                    ind = s * self.num_warehouses + w
+                    # print(ind)
+                    if s_w_g[ind] > 0:
+                        supplier_to_warehouse_plan.append(
+                            Plan(from_entity_id=s, to_entity_id=w, num_items=int(s_w_g[ind])))
+
+            supplier_to_warehouse_plan_list.append(supplier_to_warehouse_plan)
+
+            w_r_g = today_g[self.num_suppliers * self.num_warehouses:]
+            warehouse_to_retailer_plan = []
+            for w in range(self.num_warehouses):
+                for r in range(self.num_retailers):
+                    ind = w * self.num_retailers + r
+                    # print(ind)
+                    if w_r_g[ind] > 0:
+                        warehouse_to_retailer_plan.append(
+                            Plan(from_entity_id=w, to_entity_id=r, num_items=int(w_r_g[ind])))
+            warehouse_to_retailer_plan_list.append(warehouse_to_retailer_plan)
+
+        discard_age_per_retailer = 2 + np.round(g[-self.num_retailers:] * (ITEM_AGE_TO_DISCARD - 2) // self.max_domain)
+
+        self.sim.set_demand(demand=demand)
+        self.sim.set_lead_time(lead_time_list=lead_time_list)
+        self.sim.set_disruption_days(disruption_days=disruption_days)
+        # run simulation
+        self.sim.run_simulation(self.num_days,
+                                supplier_to_warehouse_plan_list,
+                                warehouse_to_retailer_plan_list,
+                                discard_age_per_retailer)
+
+        fitness = self.sim.total_sell - self.sim.total_cost - (self.sim.shortage * settings.PHI)
+        return fitness
+
+import random
+from tqdm import tqdm
+import numpy as np
+
+
+class GeneticAlgorithm:
+    def __init__(self, fitness_manager, population_size, gene_length, mutation_rate, crossover_rate, max_domain):
+        self.fitness_manager = fitness_manager
+        self.population_size = population_size
+        self.gene_length = gene_length
+        self.mutation_rate = mutation_rate
+        self.crossover_rate = crossover_rate
+        self.max_domain = max_domain
+        self.population = self.initialize_population()
+        self.max_fitness_score = -np.inf
+
+    def initialize_population(self):
+        return np.round(np.random.rand(self.population_size, self.gene_length) * self.max_domain)
+
+    def mutate_gene(self, gene):
+        mutated_gene = list(gene)
+
+        for i in range(len(mutated_gene)):
+            if random.uniform(0, 1) < self.mutation_rate:
+                mutation = random.uniform(-1, 1) * self.max_domain / 2
+                mutated_gene[i] = max(0, min(self.max_domain, mutated_gene[i] + mutation))
+
+        return mutated_gene
+
+    def multi_point_crossover(self, parent1, parent2):
+        crossover_points = sorted(random.sample(range(self.gene_length), 2))
+
+        child1 = np.concatenate((parent1[:crossover_points[0]], parent2[crossover_points[0]:crossover_points[1]],
+                                 parent1[crossover_points[1]:]))
+        child2 = np.concatenate((parent2[:crossover_points[0]], parent1[crossover_points[0]:crossover_points[1]],
+                                 parent2[crossover_points[1]:]))
+
+        return child1, child2
+
+    def arithmetic_crossover(self, parent1, parent2):
+        alpha = random.uniform(0, 1)
+        child1 = [np.round(alpha * p1 + (1 - alpha) * p2) for p1, p2 in zip(parent1, parent2)]
+        child2 = [np.round(alpha * p2 + (1 - alpha) * p1) for p1, p2 in zip(parent1, parent2)]
+
+        return child1, child2
+
+    def get_random_parent(self):
+        return np.random.randint(self.population_size)
+
+    def roulette_wheel_selection(self, fitness_scores_, num_selections):
+        if min(fitness_scores_) < 0:
+            fitness_scores = fitness_scores_ - min(fitness_scores_)
+        else:
+            fitness_scores = fitness_scores_
+
+        selected_indices = []
+
+        for _ in range(num_selections):
+            total_fitness = sum(fitness_scores)
+            selected_value = random.uniform(0, total_fitness)
+            cumulative_fitness = 0
+
+            for i, fitness in enumerate(fitness_scores):
+                cumulative_fitness += fitness
+                if cumulative_fitness >= selected_value:
+                    selected_indices.append(i)
+                    break
+
+        return selected_indices
+
+    def evolve(self):
+        # create new sample for this generation
+        self.fitness_manager.sample_disruptions()
+        self.fitness_manager.sample_demand()
+        self.fitness_manager.sample_lead_time()
+
+        new_population = []
+
+        for _ in range(self.population_size // 2):
+            # Multi-point crossover
+            child1, child2 = self.multi_point_crossover(self.population[self.get_random_parent(), :],
+                                                        self.population[self.get_random_parent(), :])
+            new_population.extend([child1, child2])
+
+            # Arithmetic crossover
+            child1, child2 = self.arithmetic_crossover(self.population[self.get_random_parent(), :],
+                                                       self.population[self.get_random_parent(), :])
+
+            new_population.extend([child1, child2])
+
+            # Mutate children
+            child1 = self.mutate_gene(self.population[self.get_random_parent(), :])
+            child2 = self.mutate_gene(self.population[self.get_random_parent(), :])
+
+            new_population.extend([child1, child2])
+
+        new_population = np.array(new_population)
+        self.population = np.unique(self.population, axis=0)
+
+        population_fitness_scores = [self.fitness_manager.calculate(individual) for individual in self.population]
+        top_k = int(self.population_size // 10)
+
+        old_selected_individuals = np.argpartition(population_fitness_scores, -top_k)[-top_k:]
+        old_selected_individuals = old_selected_individuals.squeeze()
+
+        new_population_fitness_scores = [self.fitness_manager.calculate(individual) for individual in new_population]
+        new_selected_individuals_1 = np.argpartition(new_population_fitness_scores, -top_k)[-top_k:]
+        new_selected_individuals_1 = new_selected_individuals_1.squeeze()
+
+        new_selected_individuals_2 = self.roulette_wheel_selection(new_population_fitness_scores,
+                                                                   self.population_size - len(
+                                                                       old_selected_individuals) - len(
+                                                                       new_selected_individuals_1))
+
+        new_population = np.concatenate(
+            [self.population[old_selected_individuals, :],
+             new_population[new_selected_individuals_1, :],
+             new_population[new_selected_individuals_2, :]], axis=0)
+
+        current_fitness = max([max(population_fitness_scores), max(new_population_fitness_scores)])
+        if current_fitness > self.max_fitness_score:
+            self.max_fitness_score = current_fitness
+        print(self.max_fitness_score)
+        self.population = new_population
+
+    def return_best_gene(self):
+        population_fitness_scores = [self.fitness_manager.calculate(individual) for individual in self.population]
+        return self.population[np.argmax(population_fitness_scores), :]
+
+    def run(self, number_of_epoch):
+        if number_of_epoch != -1:
+            for _ in tqdm(range(number_of_epoch)):  # number of epochs
+                self.evolve()
+        else:
+            pass
+        import pickle
+
+        with open('population.pkl', 'wb') as f:
+            pickle.dump({'population': self.population}, f)
+
+from fitness import FitnessManager
+from ga import GeneticAlgorithm
+import numpy as np
+from settings import *
+
+if __name__ == '__main__':
+
+    # code
+    # In each gene, first the model determines the plan, then it determines the max_discard
+    gene_length = ((num_suppliers * num_warehouses + num_warehouses * num_retailers) * num_days) + num_retailers
+
+    fm = FitnessManager(num_days=num_days,
+                        num_suppliers=num_suppliers,
+                        num_warehouses=num_warehouses,
+                        num_retailers=num_retailers,
+                        demand_distribution=demand_distribution,
+                        num_simulations_per_individual=num_simulations_per_individual,
+                        supplier_to_warehouse_cost=supplier_to_warehouse_cost,
+                        warehouse_to_retailer_cost=warehouse_to_retailer_cost,
+                        warehouse_to_retailer_setup_cost=warehouse_to_retailer_setup_cost,
+                        retailer_stock_cost=retailer_stock_cost,
+                        num_retailer_initial_items=num_retailer_initial_items,
+                        item_initial_price=ITEM_INITIAL_PRICE,
+                        beta=BETA,
+                        max_domain=max_items)
+
+    ga = GeneticAlgorithm(fitness_manager=fm,
+                          population_size=population_size,
+                          gene_length=gene_length,
+                          mutation_rate=mutation_rate,
+                          crossover_rate=crossover_rate,
+                          max_domain=max_items)
+    ga.run(total_generations)
+
+    gen = ga.return_best_gene()
+    print(gen)
+    fm.calculate(gen, write_logs=True)
+
+import numpy as np
+
+# simulation settings
+num_suppliers = 1
+num_warehouses = 2
+num_retailers = 3
+num_days = 14
+
+supplier_to_warehouse_cost = 1.5 + np.zeros((num_suppliers, num_warehouses))
+# supplier_to_warehouse_cost[0, 0] = 2
+warehouse_to_retailer_cost = 1.5 + np.zeros((num_warehouses, num_retailers))
+# warehouse_to_retailer_cost[1, 1] = 10
+warehouse_to_retailer_setup_cost = 40
+
+retailer_stock_cost = 0.5 + np.zeros((num_retailers,))
+num_retailer_initial_items = 0
+
+num_simulations_per_individual = 1  # number of sample simulation for each individual
+demand_distribution = {1: {'mean': 1000, 'std': 10},
+                       2: {'mean': 800, 'std': 10},
+                       3: {'mean': 500, 'std': 10},
+                       #4: {'mean': 100, 'std': 10},
+                       # 5: {'mean': 64, 'std': 5},
+                       # 6: {'mean': 55, 'std': 5},
+                       # 7: {'mean': 46, 'std': 5},
+                       # 8: {'mean': 37, 'std': 5},
+                       # 9: {'mean': 28, 'std': 5},
+                       # 10: {'mean': 19, 'std': 5}
+                       }
+
+max_items = sum([v['mean'] for v in demand_distribution.values()])  # limits the number of items in each plan
+ITEM_INITIAL_PRICE = 9
+BETA = 0.01
+
+# genetic algorithm settings
+population_size = 100
+mutation_rate = 0.5
+crossover_rate = 0.2
+total_generations = 120
+
+# fitness formula
+fitness_formula = "mean"  # could be 'mean', 'std' or 'mean/std'
+
+# LEAD_TIME = 1
+MAX_LEAD_TIME = 0
+MIN_LEAD_TIME = 0
+
+ITEM_AGE_TO_DISCARD = max(demand_distribution.keys()) + 1  # 11 for this setting
+
+MAX_DISCARD_AGE = 4  # IF None the model will try to find discard age
+
+PHI = 0.5  # Shortage penalty
+
+
+D_ALPHA = 0.5  # disruption alpha
+D_GAMMA = 0.5  # disruption gamma
+D_BETA = 0.2  # disruption beta
+D_MAX_DAY = 6  # maximum day at which disruption can happen
+D_MAX_PERIOD = 2  # maximum day disruption period
+
+import numpy as np
+
+import settings
+from settings import MAX_DISCARD_AGE
+from collections import defaultdict
+
+
+class Entity:
+    def __init__(self):
+        self.items = {}
+
+    def load_items(self, items: dict):
+        """
+
+        :param items: dict with age as key and number as value
+        :return:
+        """
+        for k, v in items.items():
+            if k in self.items:
+                self.items[k] += v
+            else:
+                self.items[k] = v
+
+    def get_items(self, n):
+        """
+        Get n items, prioritizing the oldest items.
+
+        :param n: Number of items to get.
+        :return: Dictionary of obtained items.
+        """
+        result = {}
+
+        for key in list(self.items.keys())[::-1]:
+            if n <= 0:
+                break
+
+            # Determine the number of items to take from the current key
+            take = min(self.items[key], n)
+            if take != 0:
+                result[key] = take
+                self.items[key] -= take
+                n -= take
+
+                if self.items[key] == 0:
+                    del self.items[key]
+
+        return result
+
+    def increase_age(self):
+        """increases age of all items"""
+        # temp_items = {1: 0}  # to keep items sorted
+        # temp_items.update({key + 1: value for key, value in self.items.items()})
+        # self.items = temp_items
+
+        self.items = {key + 1: value for key, value in self.items.items()}
+
+    def __str__(self):
+        return self.items.__str__()
+
+    def total_items(self):
+        return sum(self.items.values())
+
+
+class Supplier(Entity):
+    def __init__(self):
+        super().__init__()
+
+    def get_items(self, n):
+        return {1: n}  # return all n items if requested
+
+
+class WareHouse(Entity):
+    def __init__(self):
+        super().__init__()
+
+
+class Retailer(Entity):
+    def __init__(self, demand: dict, n_initial_items, discard_age, lead_time):
+        super().__init__()
+        self.demand = demand
+        self.items[1] = n_initial_items
+        if MAX_DISCARD_AGE:
+            self.discard_age = MAX_DISCARD_AGE
+        else:
+            self.discard_age = discard_age
+        self.discarded_count = 0
+        self.lead_time = lead_time
+
+    def sell(self, day):
+        shortage = 0
+        total_sell = 0
+        items_sold_dict = {}
+
+        for k, v in self.demand[day].items():
+            if k not in self.items:
+                continue
+            items_sold = min(self.items[k], v['count'])
+            shortage = shortage + max(0, self.items[k], v['count'])
+            self.items[k] -= items_sold
+
+            if self.items[k] == 0:
+                del self.items[k]
+
+            total_sell += items_sold * v['price']
+            items_sold_dict[k] = items_sold
+
+        return total_sell, items_sold_dict, shortage
+
+    def destroy_old_items(self):
+        if self.discard_age in self.items:
+            self.discarded_count = self.items[self.discard_age]
+            del self.items[self.discard_age]
+        else:
+            self.discarded_count = 0
+
+
+class Plan:
+    def __init__(self, from_entity_id: int, to_entity_id: int, num_items: int):
+        self.from_entity_id = from_entity_id
+        self.to_entity_id = to_entity_id
+        self.num_items = num_items
+
+
+class Simulator:
+    def __init__(self,
+                 num_suppliers: int,
+                 num_warehouses: int,
+                 num_retailers: int,
+                 supplier_to_warehouse_cost: np.array,
+                 warehouse_to_retailer_cost: np.array,
+                 warehouse_to_retailer_setup_cost: int,
+                 retailer_stock_cost: np.array,
+                 num_retailer_initial_items: int):
+        """
+
+        :param num_suppliers: number of suppliers
+        :param num_warehouses: number of warehouses
+        :param num_retailers: number of retailers
+        :param supplier_to_warehouse_cost: transportation cost from supplier to warehouse
+        :param warehouse_to_retailer_cost: transportation cost from warehouse to retailer
+        :param warehouse_to_retailer_setup_cost: setup cost from warehouse to retailer
+        :param retailer_stock_cost: stock cost in retailer
+        :param num_retailer_initial_items: number of items in retailer at the beginning
+        """
+        self.num_suppliers = num_suppliers
+        self.num_warehouses = num_warehouses
+        self.num_retailers = num_retailers
+        self.supplier_to_warehouse_cost = supplier_to_warehouse_cost
+        self.warehouse_to_retailer_cost = warehouse_to_retailer_cost
+        self.warehouse_to_retailer_setup_cost = warehouse_to_retailer_setup_cost
+        self.retailer_stock_cost = retailer_stock_cost
+        self.num_retailer_initial_items = num_retailer_initial_items
+
+        self.demand = None
+        self.lead_time_list = None
+        self.disruption_days = None
+        self.supplier_list = []
+        self.warehouse_list = []
+        self.retailer_list = []
+        self.day = 0
+        self.total_sell = 0
+        self.total_cost = 0
+        self.total_transport_cost_w_r = 0  # total transport cost from warehouse to retailer
+        self.total_transport_cost_s_w = 0  # total transport cost from supplier to warehouse
+        self.total_setup_cost_w_r = 0  # total setup cost from warehouse to retailer
+        self.total_stock_cost = 0  # total stock cost in retailer
+        self.s_w_plan_memory = defaultdict(list)  # to support lead time
+        self.discard_age_per_retailer = None
+        self.shortage = 0
+
+        self.log_transport = []
+        self.log_warehouse = []
+        self.log_retailer = []
+
+    def set_demand(self, demand: dict):
+        self.demand = demand
+
+    def set_lead_time(self, lead_time_list: list):
+        self.lead_time_list = lead_time_list
+
+    def set_disruption_days(self, disruption_days: list):
+        self.disruption_days = disruption_days
+
+    def restart(self):
+        self.supplier_list = [Supplier() for i in range(self.num_suppliers)]
+        self.warehouse_list = [WareHouse() for i in range(self.num_warehouses)]
+        self.retailer_list = [
+            Retailer(self.demand, self.num_retailer_initial_items,
+                     int(self.discard_age_per_retailer[i]), self.lead_time_list[i])
+            for i in range(self.num_retailers)]
+
+        self.day = 0
+        self.total_sell = 0
+        self.total_cost = 0
+        self.total_transport_cost_w_r = 0  # total transport cost from warehouse to retailer
+        self.total_transport_cost_s_w = 0  # total transport cost from supplier to warehouse
+        self.total_setup_cost_w_r = 0  # total setup cost from warehouse to retailer
+        self.total_stock_cost = 0  # total stock cost in retailer
+        self.s_w_plan_memory = defaultdict(list)  # to support lead time
+
+        self.log_transport = []
+        self.log_warehouse = []
+        self.log_retailer = []
+        self.shortage = 0
+
+    def _perform_supplier_to_warehouse_plan(self, supplier_to_warehouse_plan: list[Plan]):
+
+        transport_cost_s_w = 0
+        # perform supplier_to_warehouse_plan
+        for p in supplier_to_warehouse_plan:
+            items = self.supplier_list[p.from_entity_id].get_items(p.num_items)
+            c = 0
+            number_of_items = sum(items.values())
+            if number_of_items > 0:
+                self.warehouse_list[p.to_entity_id].load_items(items)
+                c = self.supplier_to_warehouse_cost[p.from_entity_id, p.to_entity_id] * number_of_items
+                transport_cost_s_w += c
+
+            log = {'day': self.day,
+                   'from_id': p.from_entity_id,
+                   'from_entity': 'supplier',
+                   'to_id': p.to_entity_id,
+                   'to_entity': 'warehouse',
+                   'order_items': p.num_items,
+                   'executed_items': number_of_items,
+                   'transport_cost': c,
+                   'setup_cost': 0}
+            self.log_transport.append(log)
+
+        return transport_cost_s_w
+
+    def _perform_single_warehouse_to_retailer_plan(self, p: Plan):
+        items = self.warehouse_list[p.from_entity_id].get_items(p.num_items)
+        c = 0
+        setup_cost = 0
+        number_of_items = sum(items.values())
+
+        if number_of_items > 0:
+            self.retailer_list[p.to_entity_id].load_items(items)
+            c = self.warehouse_to_retailer_cost[p.from_entity_id, p.to_entity_id] * number_of_items
+            setup_cost = self.warehouse_to_retailer_setup_cost
+
+        log = {'day': self.day,
+               'from_id': p.from_entity_id,
+               'from_entity': 'warehouse',
+               'to_id': p.to_entity_id,
+               'to_entity': 'retailer',
+               'order_items': p.num_items,
+               'executed_items': number_of_items,
+               'transport_cost': c,
+               'setup_cost': setup_cost}
+        return log, c, setup_cost
+
+    def _perform_warehouse_to_retailer_plan(self, warehouse_to_retailer_plan: list[Plan]):
+
+        # perform warehouse_to_retailer_plan
+        setup_cost_w_r = 0
+        transport_cost_w_r = 0
+
+        for p in warehouse_to_retailer_plan:
+            retailer_id = p.to_entity_id
+            retailer_lead_time = self.retailer_list[retailer_id].lead_time
+            self.s_w_plan_memory[retailer_id].append(p)
+
+            if self.day < retailer_lead_time:
+                continue
+
+            if self.day in self.disruption_days:
+                continue
+
+            p_to_apply = self.s_w_plan_memory[retailer_id].pop(0)
+
+            # check lead time for retailer
+            log, c, setup_cost = self._perform_single_warehouse_to_retailer_plan(p_to_apply)
+
+            transport_cost_w_r += c
+            setup_cost_w_r += setup_cost
+
+            self.log_transport.append(log)
+
+        for i, w in enumerate(self.warehouse_list):
+            log = {'day': self.day,
+                   'entity': 'warehouse',
+                   'entity_id': i}
+            log.update({f'item_remaining_age_{k}': v for k, v in w.items.items()})
+            self.log_warehouse.append(log)
+
+        return setup_cost_w_r, transport_cost_w_r
+
+    def _perform_retailers_actions(self):
+
+        # perform today's sell
+        retailers_sold_dict = {}
+        total_sell = 0
+        for i, r in enumerate(self.retailer_list):
+            sell_amount, items_sold_dict, shortage = r.sell(self.day)
+            self.shortage = self.shortage + shortage
+            retailers_sold_dict[i] = {'items_sold': items_sold_dict, 'sell_amount': sell_amount}
+            total_sell = total_sell + sell_amount
+
+        for r in self.retailer_list:
+            r.increase_age()
+            r.destroy_old_items()
+
+        # calculate stock cost
+        retailers_stock_dict = {}
+        stock_cost = 0
+        for i, r in enumerate(self.retailer_list):
+            retailers_stock_dict[i] = {'remaining_items': r.total_items(),
+                                       'stock_cost': self.retailer_stock_cost[i] * r.total_items()}
+            stock_cost += retailers_stock_dict[i]['stock_cost']
+
+        for i, r in enumerate(self.retailer_list):
+            log = {'day': self.day,
+                   'retailer_id': i,
+                   'sell_amount': retailers_sold_dict[i]['sell_amount'],
+                   'item_remaining_total': retailers_stock_dict[i]['remaining_items'],
+                   'total_stock_cost': retailers_stock_dict[i]['stock_cost']}
+
+            log.update({f'item_sold_age_{k}': v for k, v in retailers_sold_dict[i]['items_sold'].items()})
+            log.update({f'item_remaining_age_{k}': v for k, v in r.items.items()})
+            log.update({'discard_count': r.discarded_count})
+            log.update({'discard_age': r.discard_age})
+            log.update({'lead_time': r.lead_time})
+
+            self.log_retailer.append(log)
+
+        return total_sell, stock_cost
+
+    def run_day(self, supplier_to_warehouse_plan: list[Plan], warehouse_to_retailer_plan: list[Plan]):
+
+        transport_cost_s_w = self._perform_supplier_to_warehouse_plan(supplier_to_warehouse_plan)
+        setup_cost_w_r, transport_cost_w_r = self._perform_warehouse_to_retailer_plan(warehouse_to_retailer_plan)
+
+        total_sell, stock_cost = self._perform_retailers_actions()
+
+        self.day = self.day + 1
+
+        self.total_transport_cost_w_r += transport_cost_w_r
+        self.total_transport_cost_s_w += transport_cost_s_w
+        self.total_setup_cost_w_r += setup_cost_w_r
+        self.total_stock_cost += stock_cost
+
+        self.total_sell += total_sell
+        self.total_cost = self.total_transport_cost_w_r + self.total_transport_cost_s_w + self.total_setup_cost_w_r + self.total_stock_cost
+
+    def print_status(self):
+        print('\n\n')
+        print(f'Status for day: {self.day}')
+        print(f'Total Sell: {self.total_sell}')
+        print(f'Total Cost: {self.total_transport_cost_s_w + self.total_transport_cost_w_r + self.total_stock_cost}')
+
+        print(f'Cost supplier to warehouse: {self.total_transport_cost_s_w}')
+        print(f'Cost warehouse to retailer: {self.total_transport_cost_w_r}')
+        print(f'Cost warehouse to retailer setup: {self.total_setup_cost_w_r}')
+        print(f'Cost stock in retailer    : {self.total_stock_cost}')
+
+        print('--------------------------')
+        print('Suppliers')
+        for s in self.supplier_list:
+            print(s)
+        print('--------------------------')
+        print('Warehouses')
+        for w in self.warehouse_list:
+            print(w)
+        print('--------------------------')
+        print('Retailers')
+        for r in self.retailer_list:
+            print(r)
+
+    def run_simulation(self, total_days,
+                       supplier_to_warehouse_plan_list,
+                       warehouse_to_retailer_plan_list,
+                       discard_age_per_retailer,
+                       verbose=False):
+        """
+
+        :param total_days:
+        :param supplier_to_warehouse_plan_list: list of supplier to warehouse plans for each day
+        :param warehouse_to_retailer_plan_list: list of warehouse to retailer plans for each day
+        :param discard_age_per_retailer: maximum of discard for each retailer
+        :param verbose:
+        :return:
+        """
+        self.discard_age_per_retailer = discard_age_per_retailer
+        self.restart()
+        for i in range(total_days):
+            self.run_day(supplier_to_warehouse_plan_list[i], warehouse_to_retailer_plan_list[i])
+            if verbose:
+                self.print_status()
+
+
+def transform_demand(d: dict, item_initial_price: int, beta: float):
+    def quality_function(age):
+        return 100 * np.exp(-0.1 * age)
+
+    return {k: {'count': v, 'price': item_initial_price * beta * quality_function(k)} for k, v in d.items()}
